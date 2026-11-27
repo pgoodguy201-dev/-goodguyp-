@@ -9,6 +9,7 @@
 
 -- 多源加载 UI 库（国内 GitHub 常被重置，依次回退）
 local SOURCES = {
+    'https://fastly.jsdelivr.net/gh/mstudio45/LinoriaLib@main/',
     'https://cdn.jsdelivr.net/gh/mstudio45/LinoriaLib@main/',
     'https://raw.githubusercontent.com/mstudio45/LinoriaLib/main/',
     'https://ghproxy.net/https://raw.githubusercontent.com/mstudio45/LinoriaLib/main/',
