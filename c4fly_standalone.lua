@@ -1,123 +1,118 @@
--- C4Fly 独立版 —— C4 自由飞行 + 贴附引爆（不依赖 bloody）
---感谢nerx团队的wegame
--- 用法：拿到 C4 → 扔一颗 → 摇杆飞行、跳跃键上升 → 靠近敌人自动贴附引爆
+-- C4Fly Mobile —— 手机端 C4 自由飞行控制
+-- 原版：nerx团队的wegame 2026 12 04（键盘版）；本版为触屏适配
+--感谢wegame
+-- 用法：拿到 C4 → 扔一颗 → 自动进入飞行视角 → 方向键飞行 → 投放 / 投放并引爆
+
+if type(getgenv().C4Fly_Off) == "function" then
+    pcall(getgenv().C4Fly_Off)
+end
 
 local Players = game:GetService("Players")
-local RS = game:GetService("ReplicatedStorage")
-local RunS = game:GetService("RunService")
-local Plr = Players.LocalPlayer
-local Remotes = RS:WaitForChild("Remotes")
-local FireR = Remotes:WaitForChild("Fire")
-local VIEW = true
-local function c4log(msg) print("[C4]" .. tostring(msg)) end
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
 
-if type(getgenv().C4FlyCore_Off) == "function" then pcall(getgenv().C4FlyCore_Off) end
+local LP = Players.LocalPlayer
+local REMOTE = ReplicatedStorage.Remotes.Fire
+local TEMPLATE = ReplicatedStorage.Models.Bullets.C4
 
---==== C4Fly Core (standalone) ====
--- 依赖：外部提供 Plr / FireR / RS / Players / RunS / workspace
--- 外部可选：c4log(msg) 打印；Toggles/Options 不依赖
---================================================================== C4 飞行控制（本地克隆 + Hit 贴附 + Detonate）
-local C4FLY = {
-    on = false, autoBoom = true,
-    speed = 42, lift = 26, smooth = 8, turnSmooth = 2.5,
-    radius = 3.5, camDist = 18, camHeight = 8, camAhead = 6,
-    active = false, pending = false, frozen = false,
-    part = nil, face = nil, smoothDir = nil, prevPos = nil,
-    startedAt = 0, bypass = false,
-    camType = nil, camSubject = nil, walkSpeed = nil, jumpH = nil, jumpT = 0,
-    controls = nil, enemy = { list = {}, at = 0 },
+local CONFIG = {
+    speed = 42,
+    liftSpeed = 26,
+    smooth = 8,
+    turnSmooth = 2.5,     -- 朝向跟随速度（越小越稳）
+    collideRadius = 3.5,  -- 基准判定半径（会叠加目标体积半径）
+    turnSpeed = 2.4,
+    cameraDistance = 18,
+    cameraHeight = 8,
+    cameraAhead = 6,
+    ghostRadius = 0.8,
 }
-local C4_INPUT = { up = 0, down = 0 }
 
-local function c4Flat(v) return Vector3.new(v.X, 0, v.Z) end
+local state = {
+    active = false,
+    pending = false,
+    frozen = false,
+    part = nil,
+    yaw = 0,
+    camType = nil,
+    camSubject = nil,
+    walkSpeed = nil,
+    freezeCF = nil,
+    jumpHeight = nil,
+    jumpT = 0,
+    controls = nil,
+    smoothDir = Vector3.zero,
+    face = nil,
+    autoDetonate = true,
+    lastCheck = 0,
+    bypass = false,
+}
 
-local function c4Stop(keepPart)
-    if not C4FLY.active then return end
-    C4FLY.active = false
-    local cam = workspace.CurrentCamera
+-- 触屏输入（替代 WASD）
+local input = { fwd = 0, back = 0, left = 0, right = 0, up = 0, down = 0 }
+
+local LOGFILE = "c4fly_log.txt"
+local logBuf = {}
+local function dlog2(msg)
+    local line = os.date("%H:%M:%S ") .. tostring(msg)
+    print("[C4Fly] " .. tostring(msg))
+    logBuf[#logBuf + 1] = line
+    if #logBuf > 120 then table.remove(logBuf, 1) end
+    pcall(writefile, LOGFILE, table.concat(logBuf, "\n"))
+end
+
+local function flat(v)
+    return Vector3.new(v.X, 0, v.Z)
+end
+
+local function stopControl(keepPart)
+    if not state.active then return end
+    state.active = false
+    local cam = Workspace.CurrentCamera
     if cam then
-        if C4FLY.camType then cam.CameraType = C4FLY.camType end
-        if C4FLY.camSubject then cam.CameraSubject = C4FLY.camSubject end
+        if state.camType then cam.CameraType = state.camType end
+        if state.camSubject then cam.CameraSubject = state.camSubject end
     end
-    local ch = Plr.Character
-    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
-        if C4FLY.walkSpeed then hum.WalkSpeed = C4FLY.walkSpeed end
-        if C4FLY.jumpH then hum.JumpHeight = C4FLY.jumpH end
+        if state.walkSpeed then hum.WalkSpeed = state.walkSpeed end
+        if state.jumpHeight then hum.JumpHeight = state.jumpHeight end
     end
-    C4FLY.controls = nil
-    C4FLY.jumpT = 0
-    C4FLY.camType = nil
-    C4FLY.camSubject = nil
-    if not keepPart and C4FLY.part then C4FLY.part:Destroy() end
-    C4FLY.part = nil
+    state.controls = nil
+    state.jumpT = 0
+    state.camType = nil
+    state.camSubject = nil
+    state.walkSpeed = nil
+    state.freezeCF = nil
+    for k in pairs(input) do input[k] = 0 end
+    if not keepPart and state.part then state.part:Destroy() end
+    state.part = nil
 end
 
-local function c4DistSeg(pt, a, b)
-    local ab = b - a
-    local den = ab:Dot(ab)
-    if den < 1e-6 then return (pt - a).Magnitude end
-    local t = math.clamp((pt - a):Dot(ab) / den, 0, 1)
-    return (pt - (a + ab * t)).Magnitude
-end
-
-local C4_CHECK_PARTS = { "Head", "HumanoidRootPart", "UpperTorso", "Torso", "LeftFoot", "RightFoot" }
-local function c4RefreshEnemies()
-    if tick() - C4FLY.enemy.at < 0.25 then return end
-    C4FLY.enemy.at = tick()
-    local out = {}
-    local myChar = Plr.Character
-    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
-    local myName, myDisp = Plr.Name, Plr.DisplayName
-    pcall(function()
-        for _, h in ipairs(workspace:GetDescendants()) do
-            if h:IsA("Humanoid") and h.Health > 0 and h ~= myHum then
-                local model = h.Parent
-                if model and model ~= myChar and model.Name ~= myName and model.Name ~= myDisp
-                    and Players:GetPlayerFromCharacter(model) ~= Plr then
-                    local pts = {}
-                    for _, n in ipairs(C4_CHECK_PARTS) do
-                        local pt = model:FindFirstChild(n)
-                        if pt and pt:IsA("BasePart") then pts[#pts + 1] = pt end
-                    end
-                    if #pts > 0 then
-                        local rad = 2
-                        pcall(function() rad = math.clamp(model:GetExtentsSize().Magnitude * 0.3, 1.5, 8) end)
-                        out[#out + 1] = { pts = pts, rad = rad }
-                    end
-                end
-            end
-        end
-    end)
-    C4FLY.enemy.list = out
-end
-
-local function c4Nearest(fromPos, toPos, base)
-    local best, bestD = nil, base
-    for _, e in ipairs(C4FLY.enemy.list) do
-        for _, pt in ipairs(e.pts) do
-            if pt.Parent then
-                local d = c4DistSeg(pt.Position, fromPos, toPos) - e.rad
-                if d < bestD then bestD, best = d, pt end
-            end
+local function hideThrownVisual()
+    local cache = Workspace:FindFirstChild("Cache")
+    if not cache then return end
+    local function scan()
+        for _, d in ipairs(cache:GetChildren()) do
+            if d.Name == "C4" and d:IsA("BasePart") then d.Transparency = 1 end
         end
     end
-    return best, bestD
+    scan()
+    task.delay(0.1, scan)
+    task.delay(0.3, scan)
 end
 
-local function c4Start(data)
-    if C4FLY.active then c4Stop() end
+local function startControl(data)
+    if state.active then stopControl() end
     if type(data) ~= "table" then return end
     local origin, dir = data.origin, data.direction
     if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" then return end
-    dir = c4Flat(dir)
+    dir = flat(dir)
     if dir.Magnitude < 0.01 then dir = Vector3.new(0, 0, -1) end
     dir = dir.Unit
-    local tpl = RS:FindFirstChild("Models")
-    tpl = tpl and tpl:FindFirstChild("Bullets")
-    tpl = tpl and tpl:FindFirstChild("C4")
-    if not tpl then c4log("c4fly: 找不到 C4 模板"); return end
-    local part = tpl:Clone()
+    local part = TEMPLATE:Clone()
     part.Name = "C4_Fly"
     part.Anchored = true
     part.CanCollide = false
@@ -126,207 +121,318 @@ local function c4Start(data)
     part.Transparency = 0
     local pos = origin + dir * 3
     part.CFrame = CFrame.lookAt(pos, pos + dir)
-    part.Parent = workspace
-    C4FLY.part = part
-    C4FLY.face = dir
-    C4FLY.smoothDir = Vector3.zero
-    C4FLY.prevPos = pos
-    C4FLY.active = true
-    C4FLY.pending = false
-    C4FLY.startedAt = tick()
-    local cam = workspace.CurrentCamera
+    part.Parent = Workspace
+    state.part = part
+    state.yaw = math.atan2(-dir.X, -dir.Z)
+    state.face = dir
+    state.smoothDir = Vector3.zero
+    state.active = true
+    state.pending = false
+    state.startedAt = tick()
+    state.prevPos = pos
+    dlog2("进入飞行 at " .. tostring(pos))
+    state.frozen = false
+    local cam = Workspace.CurrentCamera
     if cam then
-        C4FLY.camType = cam.CameraType
-        C4FLY.camSubject = cam.CameraSubject
+        state.camType = cam.CameraType
+        state.camSubject = cam.CameraSubject
         cam.CameraType = Enum.CameraType.Scriptable
     end
-    local ch = Plr.Character
-    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
-        C4FLY.walkSpeed = hum.WalkSpeed
-        C4FLY.jumpH = hum.JumpHeight
+        state.walkSpeed = hum.WalkSpeed
+        state.jumpHeight = hum.JumpHeight
         hum.WalkSpeed = 0
-        hum.JumpHeight = 0
+        hum.JumpHeight = 0          -- 防止跳跃键真的把人弹起来
     end
+    -- 读原生摇杆输入（不受 WalkSpeed 影响）
     pcall(function()
-        local pm = Plr.PlayerScripts:FindFirstChild("PlayerModule")
-        if pm then C4FLY.controls = require(pm):GetControls() end
+        local pm = LP.PlayerScripts:FindFirstChild("PlayerModule")
+        if pm then
+            local mod = require(pm)
+            state.controls = mod:GetControls()
+        end
     end)
-    c4log("c4fly: 进入飞行")
+    hideThrownVisual()
 end
 
-local function c4Finish(plant, attachPart)
-    if not C4FLY.active then return end
-    local part = C4FLY.part
+local function finish(plant, attachPart)
+    if not state.active then return end
+    local part = state.part
     local pos = part and part.Position or Vector3.zero
     local hit, normal, hitPos
     if attachPart and attachPart.Parent then
-        hit, normal, hitPos = attachPart, Vector3.new(0, 1, 0), attachPart.Position
+        -- 贴附：直接把 hit 设成目标部件，C4 就粘在他身上
+        hit = attachPart
+        normal = Vector3.new(0, 1, 0)
+        hitPos = attachPart.Position
     else
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
-        local ex = { part }
+        local exclude = { part, Workspace.Cache }
         for _, pl in ipairs(Players:GetPlayers()) do
-            if pl.Character then ex[#ex + 1] = pl.Character end
+            if pl.Character then exclude[#exclude + 1] = pl.Character end
         end
-        params.FilterDescendantsInstances = ex
-        local res = workspace:Raycast(pos, Vector3.new(0, -500, 0), params)
-        hit = res and res.Instance or workspace.Terrain
-        normal = res and res.Normal or Vector3.new(0, 1, 0)
-        hitPos = res and res.Position or pos
+        for _, folderName in ipairs({ "Humans", "Monsters", "Characters" }) do
+            local f = Workspace:FindFirstChild(folderName)
+            if f then exclude[#exclude + 1] = f end
+        end
+        params.FilterDescendantsInstances = exclude
+        local result = Workspace:Raycast(pos, Vector3.new(0, -500, 0), params)
+        hit = result and result.Instance or Workspace.Terrain
+        normal = result and result.Normal or Vector3.new(0, 1, 0)
+        hitPos = result and result.Position or pos
     end
-    c4Stop(true)
+    stopControl(true)
     if part then part:Destroy() end
+    dlog2("finish plant=" .. tostring(plant and true or false) .. " hitPos=" .. tostring(hitPos))
     if plant then
-        C4FLY.bypass = true
+        state.bypass = true
         pcall(function()
-            FireR:FireServer("C4", "Hit", {
-                hit = hit, normal = normal, position = hitPos,
-                velocity = Vector3.zero, bullet_cframe = CFrame.new(hitPos),
+            REMOTE:FireServer("C4", "Hit", {
+                hit = hit,
+                normal = normal,
+                position = hitPos,
+                velocity = Vector3.zero,
+                bullet_cframe = CFrame.new(hitPos),
             })
         end)
-        C4FLY.bypass = false
-        c4log("c4fly: 投放 " .. tostring(hit and hit.Name))
+        state.bypass = false
     end
 end
 
-local function c4FinishBoom(attachPart)
-    if not C4FLY.active then return end
-    c4Finish(true, attachPart)
+local function finishAndDetonate(attachPart)
+    if not state.active then return end
+    finish(true, attachPart)
     task.delay(0.25, function()
-        C4FLY.bypass = true
-        pcall(function() FireR:FireServer("C4", "Detonate") end)
-        C4FLY.bypass = false
-        c4log("c4fly: 引爆")
+        state.bypass = true
+        local ok = pcall(function() REMOTE:FireServer("C4", "Detonate") end)
+        state.bypass = false
+        dlog2("Detonate 发送 " .. tostring(ok))
     end)
 end
 
--- 拦截 C4 报文（链在已有 hook 外层）
-pcall(function()
-    local oldNC
-    oldNC = hookmetamethod(game, "__namecall", function(self, ...)
-        local m = getnamecallmethod()
-        if C4FLY.on and self == FireR and m == "FireServer" and not C4FLY.bypass then
-            local a = table.pack(...)
-            local t1 = a[1]
-            local isC4 = t1 == "C4" or (typeof(t1) == "Instance" and t1.Name == "C4")
-            if isC4 then
-                local act = a[2]
-                if act == "Throw" then
-                    C4FLY.pending = true
-                    task.delay(1, function() C4FLY.pending = false end)
-                    task.defer(function()
-                        task.wait(0.05)
-                        pcall(c4Start, a[3])
-                    end)
-                    return
-                elseif act == "Hit" then
-                    if C4FLY.active or C4FLY.pending then return end
-                elseif act == "Detonate" then
-                    if C4FLY.active then
-                        c4FinishBoom()
-                        return
+-- 点到线段距离（判断这一帧的移动路径是否扫过敌人）
+local function distToSegment(pt, a, b)
+    local ab = b - a
+    local denom = ab:Dot(ab)
+    if denom < 1e-6 then return (pt - a).Magnitude end
+    local t = math.clamp((pt - a):Dot(ab) / denom, 0, 1)
+    return (pt - (a + ab * t)).Magnitude
+end
+
+-- 敌人缓存：每 0.25 秒全 Workspace 扫 Humanoid；记录多点 + 包围半径
+local ENEMY = { list = {}, at = 0 }
+local CHECK_PARTS = { "Head", "HumanoidRootPart", "UpperTorso", "Torso", "LeftFoot", "RightFoot" }
+
+local function refreshEnemyCache()
+    if tick() - ENEMY.at < 0.25 then return end
+    ENEMY.at = tick()
+    local out = {}
+    local myChar = LP.Character
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    local myName = LP.Name
+    local myDisplay = LP.DisplayName
+    local ok = pcall(function()
+        for _, h in ipairs(Workspace:GetDescendants()) do
+            if h:IsA("Humanoid") and h.Health > 0 and h ~= myHum then
+                local model = h.Parent
+                if model and model ~= myChar
+                    and model.Name ~= myName and model.Name ~= myDisplay
+                    and Players:GetPlayerFromCharacter(model) ~= LP then
+                    local pts = {}
+                    for _, n in ipairs(CHECK_PARTS) do
+                        local pt = model:FindFirstChild(n)
+                        if pt and pt:IsA("BasePart") then pts[#pts + 1] = pt end
+                    end
+                    if #pts > 0 then
+                        local rad = 2
+                        pcall(function()
+                            local sz = model:GetExtentsSize()
+                            rad = math.clamp(sz.Magnitude * 0.3, 1.5, 8)
+                        end)
+                        out[#out + 1] = { pts = pts, model = model, rad = rad }
                     end
                 end
             end
         end
-        return oldNC(self, ...)
     end)
-end)
+    if ok then ENEMY.list = out end
+end
 
--- 跳跃键 = 上升
-pcall(function()
-    game:GetService("UserInputService").JumpRequest:Connect(function()
-        if C4FLY.active then C4FLY.jumpT = tick() + 0.12 end
-    end)
+-- 沿这一帧路径找最近的目标部件（距离扣除目标体积半径）
+local function nearestOnPath(fromPos, toPos, baseRadius)
+    local best, bestD = nil, baseRadius
+    for _, e in ipairs(ENEMY.list) do
+        for _, pt in ipairs(e.pts) do
+            if pt.Parent then
+                local d = distToSegment(pt.Position, fromPos, toPos) - e.rad
+                if d < bestD then bestD, best = d, pt end
+            end
+        end
+    end
+    return best, bestD
+end
+
+-- 拦截游戏的 C4 报文
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    local method = getnamecallmethod()
+    if self == REMOTE and method == "FireServer" and not state.bypass then
+        local args = { ... }
+        local toolArg = args[1]
+        local isC4 = toolArg == "C4" or (typeof(toolArg) == "Instance" and toolArg.Name == "C4")
+        if isC4 then
+            local action = args[2]
+            if action == "Throw" then
+                dlog2("拦到 Throw 报文")
+                local data = args[3]
+                state.pending = true
+                task.delay(1, function() state.pending = false end)
+                task.defer(function()
+                    task.wait(0.05)
+                    pcall(startControl, data)
+                end)
+            elseif action == "Hit" then
+                if state.active or state.pending then return end
+            elseif action == "Detonate" then
+                if state.active then
+                    finishAndDetonate()
+                    return
+                end
+            end
+        end
+    end
+    return oldNamecall(self, ...)
 end)
 
 -- 每帧驱动
-RunS.RenderStepped:Connect(function(dt)
-    if not VIEW then return end
-    if not C4FLY.active or not C4FLY.part or not C4FLY.part.Parent then return end
+-- 跳跃键 = 上升（截获跳跃请求，人不真跳）
+RunService.Heartbeat:Connect(function()
+    if state.active then
+        -- 由 InputBegan 里的 JumpRequest 标记，这里只做衰减
+    end
+end)
+
+local renderConn = RunService.RenderStepped:Connect(function(dt)
+    if not state.active or not state.part or not state.part.Parent then return end
     local step = math.min(dt, 0.1)
-    local part = C4FLY.part
-    local cam = workspace.CurrentCamera
+    -- 每帧把角色钉回起飞位置：摇杆只驱动 C4，人不跟着动
+    if state.freezeCF then
+        local ch0 = Players.LocalPlayer.Character
+        local r0 = ch0 and ch0:FindFirstChild("HumanoidRootPart")
+        if r0 then pcall(function() r0.CFrame = state.freezeCF end) end
+    end
+    local part = state.part
+    local cam = Workspace.CurrentCamera
+
+    -- 摇杆输入（官方接口，前为 -Z，右为 +X）
     local mv = Vector3.zero
-    if C4FLY.controls then
-        local ok, v = pcall(function() return C4FLY.controls:GetMoveVector() end)
+    if state.controls then
+        local ok, v = pcall(function() return state.controls:GetMoveVector() end)
         if ok and typeof(v) == "Vector3" then mv = v end
     end
+
+    -- 以相机水平朝向为基准
     local look = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
     if look.Magnitude > 0.01 then look = look.Unit else look = Vector3.new(0, 0, -1) end
-    local rightV = Vector3.new(-look.Z, 0, look.X)
-    local moveDir = look * (-mv.Z) + rightV * mv.X
+    local rightVec = Vector3.new(-look.Z, 0, look.X)
+
+    local moveDir = look * (-mv.Z) + rightVec * mv.X
     if moveDir.Magnitude > 1 then moveDir = moveDir.Unit end
+    -- 死区：摇杆轻微偏移不响应
     if moveDir.Magnitude < 0.15 then moveDir = Vector3.zero end
-    C4FLY.smoothDir = C4FLY.smoothDir:Lerp(moveDir, math.clamp(C4FLY.smooth * step, 0, 1))
-    moveDir = C4FLY.smoothDir
-    local up = (C4_INPUT.up > 0 or tick() < C4FLY.jumpT) and 1 or 0
-    local down = C4_INPUT.down or 0
-    local delta = moveDir * (C4FLY.speed * step)
-        + Vector3.new(0, (up - down) * C4FLY.lift * step, 0)
-    if delta.Magnitude > 0.0001 then
+    -- 平滑：避免猛冲与抖动
+    state.smoothDir = state.smoothDir:Lerp(moveDir, math.clamp(CONFIG.smooth * step, 0, 1))
+    moveDir = state.smoothDir
+
+    local up = ((input.up or 0) > 0 or tick() < state.jumpT) and 1 or 0
+    local down = input.down or 0
+
+    local delta = moveDir * (CONFIG.speed * step)
+        + Vector3.new(0, (up * CONFIG.liftSpeed - down * CONFIG.liftSpeed) * step, 0)
+
+    if not state.frozen and delta.Magnitude > 0.0001 then
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = { part, Plr.Character }
-        local res = workspace:Spherecast(part.Position, 0.8, delta, params)
-        if res then
-            local travel = (res.Position - part.Position).Magnitude
-            if travel > 0.05 then part.CFrame = part.CFrame + delta.Unit * (travel - 0.05) end
+        params.FilterDescendantsInstances = { part, LP.Character, Workspace.Cache }
+        local result = Workspace:Spherecast(part.Position, CONFIG.ghostRadius, delta, params)
+        if result then
+            local travel = (result.Position - part.Position).Magnitude
+            if travel > 0.05 then
+                part.CFrame = part.CFrame + delta.Unit * (travel - 0.05)
+            end
         else
             part.CFrame = part.CFrame + delta
         end
     end
+
+    -- 朝向平滑：侧推不再瞬间转头
     if moveDir.Magnitude > 0.2 then
         local desired = moveDir.Unit
-        C4FLY.face = C4FLY.face:Lerp(desired, math.clamp(C4FLY.turnSmooth * step, 0, 1))
-        if C4FLY.face.Magnitude > 0.01 then C4FLY.face = C4FLY.face.Unit end
+        if state.face then
+            state.face = state.face:Lerp(desired, math.clamp(CONFIG.turnSmooth * step, 0, 1))
+            if state.face.Magnitude > 0.01 then state.face = state.face.Unit end
+        else
+            state.face = desired
+        end
     end
-    local facing = C4FLY.face or look
+    local facing = state.face or look
     part.CFrame = CFrame.lookAt(part.Position, part.Position + facing)
     if cam then
+        local pos = part.Position
         cam.CFrame = CFrame.lookAt(
-            part.Position - facing * C4FLY.camDist + Vector3.new(0, C4FLY.camHeight, 0),
-            part.Position + facing * C4FLY.camAhead)
+            pos - facing * CONFIG.cameraDistance + Vector3.new(0, CONFIG.cameraHeight, 0),
+            pos + facing * CONFIG.cameraAhead)
     end
-    if C4FLY.autoBoom and tick() - C4FLY.startedAt > 0.2 then
-        c4RefreshEnemies()
-        local tgt, d = c4Nearest(C4FLY.prevPos or part.Position, part.Position, C4FLY.radius)
-        C4FLY.prevPos = part.Position
+
+    -- 碰人自爆
+    if state.autoDetonate and tick() - state.startedAt > 0.2 then
+        refreshEnemyCache()
+        local prevPos = state.prevPos or part.Position
+        local tgt, d = nearestOnPath(prevPos, part.Position, CONFIG.collideRadius)
+        state.prevPos = part.Position
+        state.nearestD = d
         if tgt then
-            c4log(string.format("c4fly: 贴附 %.1f -> %s", d, tostring(tgt.Name)))
-            c4FinishBoom(tgt)
+            dlog2(string.format("贴附自爆 -> %s 距离%.1f", tgt:GetFullName():sub(-28), d))
+            finishAndDetonate(tgt)
         end
     end
 end)
 
-
-
---==================== 手机 UI ====================
-local pg = Plr:WaitForChild("PlayerGui")
+--==================== 触屏 UI（右上角竖排，避开摇杆/跳跃/开火）====================
+local pg = LP:WaitForChild("PlayerGui")
 local gui = Instance.new("ScreenGui")
-gui.Name = "C4FlyCore"
+gui.Name = "C4FlyMobile"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 999
 gui.IgnoreGuiInset = true
 gui.Parent = pg
 
-local function corner(p, r)
-    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 10); c.Parent = p; return c
+local function corner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 10)
+    c.Parent = parent
+    return c
 end
 
-local function mkBtn(text, size, pos, color, onDown, onUp)
+local function mkBtn(text, w, order, color, onDown, onUp)
     local b = Instance.new("TextButton")
-    b.Size, b.Position = size, pos
+    b.Size = UDim2.new(0, w, 0, 42)
+    b.Position = UDim2.new(1, -(w + 10), 0, 118 + order * 48)
     b.BackgroundColor3 = color or Color3.fromRGB(40, 44, 56)
-    b.BackgroundTransparency = 0.1
-    b.Text, b.TextSize = text, 18
+    b.BackgroundTransparency = 0.12
+    b.Text = text
+    b.TextSize = 16
     b.TextColor3 = Color3.new(1, 1, 1)
     b.Font = Enum.Font.SourceSansBold
     b.BorderSizePixel = 0
+    b.AutoButtonColor = true
+    b.Active = true
     b.ZIndex = 60
     b.Parent = gui
-    corner(b, 10)
+    corner(b, 9)
     if onDown then
         b.InputBegan:Connect(function(i)
             local t = i.UserInputType
@@ -342,57 +448,74 @@ local function mkBtn(text, size, pos, color, onDown, onUp)
     return b
 end
 
-local OW = 108
-mkBtn("下降", UDim2.new(0, OW, 0, 46), UDim2.new(1, -124, 1, -180), Color3.fromRGB(40, 120, 190),
-    function() C4_INPUT.down = 1 end, function() C4_INPUT.down = 0 end)
+local C_ACT  = Color3.fromRGB(42, 110, 180)
+local C_BOOM = Color3.fromRGB(170, 60, 60)
+local C_TOG  = Color3.fromRGB(150, 95, 40)
+local C_SPD  = Color3.fromRGB(60, 70, 105)
 
-local boomBtn = mkBtn("碰人自爆：开", UDim2.new(0, OW, 0, 46), UDim2.new(1, -124, 1, -240), Color3.fromRGB(160, 90, 40),
-    function()
-        C4FLY.autoBoom = not C4FLY.autoBoom
-        boomBtn.Text = C4FLY.autoBoom and "碰人自爆：开" or "碰人自爆：关"
-    end)
+-- 顺序从上到下
+mkBtn("投放+引爆", 104, 0, C_BOOM, function() finishAndDetonate() end)
+mkBtn("上升", 104, 1, C_ACT,
+    function() input.up = 1 end, function() input.up = 0 end)
+mkBtn("下降", 104, 2, C_ACT,
+    function() input.down = 1 end, function() input.down = 0 end)
 
-local spdBtn = mkBtn("速度：42", UDim2.new(0, OW, 0, 46), UDim2.new(1, -124, 1, -300), Color3.fromRGB(60, 70, 100),
-    function()
-        local list = { 30, 42, 60, 80 }
-        local cur = C4FLY.speed
-        local idx = 1
-        for i, v in ipairs(list) do if v == cur then idx = i break end end
-        idx = idx % #list + 1
-        C4FLY.speed = list[idx]
-        spdBtn.Text = "速度：" .. list[idx]
-    end)
+local boomBtn
+boomBtn = mkBtn("碰人自爆：开", 104, 3, C_TOG, function()
+    state.autoDetonate = not state.autoDetonate
+    boomBtn.Text = state.autoDetonate and "碰人自爆：开" or "碰人自爆：关"
+    boomBtn.BackgroundColor3 = state.autoDetonate and C_TOG or Color3.fromRGB(70, 70, 80)
+end)
 
-mkBtn("投放+引爆", UDim2.new(0, OW, 0, 46), UDim2.new(1, -124, 1, -120), Color3.fromRGB(190, 50, 50),
-    function() c4FinishBoom() end)
+local spdBtn
+spdBtn = mkBtn("速度：42", 104, 4, C_SPD, function()
+    local list = { 30, 42, 55, 70 }
+    local cur = CONFIG.speed
+    local idx = 1
+    for i, v in ipairs(list) do if v == cur then idx = i break end end
+    idx = idx % #list + 1
+    CONFIG.speed = list[idx]
+    spdBtn.Text = "速度：" .. list[idx]
+end)
 
+-- 顶部提示（避开状态栏）
 local tip = Instance.new("TextLabel")
-tip.Size = UDim2.new(0, 330, 0, 24)
-tip.Position = UDim2.new(0, 12, 0, 96)
-tip.BackgroundTransparency = 0.35
+tip.Size = UDim2.new(0, 330, 0, 22)
+tip.Position = UDim2.new(0, 10, 0, 66)
+tip.BackgroundTransparency = 0.4
 tip.BackgroundColor3 = Color3.new(0, 0, 0)
-tip.TextColor3 = Color3.fromRGB(120, 230, 160)
-tip.TextSize = 15
+tip.TextColor3 = Color3.fromRGB(190, 190, 190)
+tip.TextSize = 14
 tip.Font = Enum.Font.SourceSansBold
 tip.TextXAlignment = Enum.TextXAlignment.Left
-tip.Text = " C4Fly：扔一颗 C4 进入飞行"
+tip.Text = " C4Fly 就绪 · 扔一颗 C4"
 tip.ZIndex = 60
 tip.Parent = gui
 corner(tip, 6)
 
-RunS.Heartbeat:Connect(function()
-    if C4FLY.active and C4FLY.part then
-        local p = C4FLY.part.Position
-        tip.Text = string.format(" 飞行中 %.0f, %.0f, %.0f", p.X, p.Y, p.Z)
+RunService.Heartbeat:Connect(function()
+    if state.active then
+        local p = state.part
+        tip.Text = string.format(" 飞行中 %.0f, %.0f, %.0f",
+            p and p.Position.X or 0, p and p.Position.Y or 0, p and p.Position.Z or 0)
+        tip.TextColor3 = Color3.fromRGB(120, 230, 160)
     else
-        tip.Text = " C4Fly：扔一颗 C4 进入飞行"
+        tip.Text = " C4Fly 就绪 · 扔一颗 C4"
+        tip.TextColor3 = Color3.fromRGB(190, 190, 190)
     end
 end)
 
-getgenv().C4FlyCore_Off = function()
-    pcall(c4Stop)
+getgenv().C4Fly_Off = function()
+    finish(false)
+    if oldNamecall then
+        pcall(function() hookmetamethod(game, "__namecall", oldNamecall) end)
+    end
+    if renderConn then
+        renderConn:Disconnect()
+        renderConn = nil
+    end
     pcall(function() gui:Destroy() end)
-    getgenv().C4FlyCore_Off = nil
+    getgenv().C4Fly_Off = nil
 end
 
-c4log("已加载 · 扔一颗 C4 起飞")
+print("[C4Fly] 已加载 · 扔一颗 C4 起飞 · 靠近敌人自动贴附引爆")
